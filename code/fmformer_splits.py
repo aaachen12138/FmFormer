@@ -13,6 +13,27 @@ def resolve_split_dir(data_dir, split_dir=None):
     return root
 
 
+def _verify_split_meta(root, hashes):
+    meta_path = Path(root) / "split_meta.json"
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+        if not isinstance(meta, dict) or any(meta.get(k) != v for k, v in hashes.items()):
+            raise ValueError(f"{meta_path} 与划分文件的 SHA256 不一致")
+
+
+def split_config_fields(data_dir, split_dir=None):
+    """Fast-fail pre-load check for CLI/resume config; returns (root, extra_config_dict)."""
+    if split_dir is None:
+        return Path(data_dir), {}
+    root = resolve_split_dir(data_dir, split_dir)
+    hashes = {
+        f"{mode}_sha256": hashlib.sha256((root / f"{mode}.json").read_bytes()).hexdigest()
+        for mode in ("train", "test")
+    }
+    _verify_split_meta(root, hashes)
+    return root, {"split_dir": str(root), **hashes}
+
+
 def _unique_keys(pairs):
     obj = {}
     for key, value in pairs:
@@ -42,11 +63,7 @@ def read_splits(root, names):
                 raise ValueError(f"{path} 中 {name} 必须为纯整数列表")
         splits.append([data[name] for name in names])
 
-    meta_path = root / "split_meta.json"
-    if meta_path.exists():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
-        if not isinstance(meta, dict) or any(meta.get(k) != v for k, v in hashes.items()):
-            raise ValueError(f"{meta_path} 与划分文件的 SHA256 不一致")
+    _verify_split_meta(root, hashes)
     return splits[0], splits[1], hashes
 
 

@@ -12,6 +12,8 @@ import torch
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
+from fmformer_splits import apply_custom_split, split_config_fields, validate_splits
+
 ROOT = Path(__file__).resolve().parent
 
 
@@ -117,7 +119,7 @@ def find_data(root):
     raise FileNotFoundError(f"{base} 下未找到数据。请用 --data 指向含 train.json 的 pixel-level 目录")
 
 
-def datasets(path, official_test):
+def datasets(path, official_test, split_dir=None, *, expected_split_extra=None):
     from FMF.datasets.ViCuDataset import ViCuDataset
 
     class OrderedDataset(ViCuDataset):
@@ -167,14 +169,34 @@ def datasets(path, official_test):
     test.keep_target = not official_test
     test.frame_split = train.get_frame_split("test", str(path), train.fmf_files)
     test.lens = [len(ids) for ids in test.frame_split]
-    if not len(train) or not len(test):
-        raise ValueError("训练集或测试集为空")
-    for name, video, a, b in zip(train.fmf_files["videos"], train.videos, train.frame_split, test.frame_split):
-        if set(a).intersection(b) or min(a+b) < 0 or max(a+b) >= len(video):
-            raise ValueError(f"{name} 的训练和测试目标帧重叠或越界")
+    if split_dir is not None:
+        actual_extra = apply_custom_split(train, test, split_dir,
+                                          repo_train=False, repo_test=bool(official_test))
+        if expected_split_extra is not None and actual_extra != expected_split_extra:
+            raise ValueError("加载数据集期间自定义划分文件发生变化，请重新启动")
+    else:
+        validate_splits(train.fmf_files["videos"], list(map(len, train.videos)),
+                        train.frame_split, test.frame_split)
+    for name, a, b in zip(train.fmf_files["videos"], train.frame_split, test.frame_split):
         print(name, "train", len(a), "test", len(b), flush=True)
     print("total train", len(train), "test", len(test), flush=True)
     return train, test
+
+
+def resolve_out_dir(out_arg, split_root=None, *, default_root=ROOT):
+    if out_arg is not None:
+        return Path(out_arg).expanduser().resolve()
+    name = "base_cls" if split_root is None else f"base_cls_{Path(split_root).name}"
+    return (Path(default_root) / "runs" / name).resolve()
+
+
+def build_config(data, args, split_extra):
+    config = dict(data=str(data), seed=args.seed, batch_size=args.batch_size,
+                  effective_batch=64, lr=5e-4, weight_decay=0.01, sampling_rate=18,
+                  official_test=args.official_test)
+    if split_extra:
+        config.update(split_extra)
+    return config
 
 
 def save_checkpoint(obj, dest):
@@ -186,7 +208,8 @@ def save_checkpoint(obj, dest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=ROOT)
-    parser.add_argument("--out", type=Path, default=ROOT / "runs/base_cls")
+    parser.add_argument("--split-dir", type=Path, default=None, help="自定义划分目录，含 train.json 与 test.json")
+    parser.add_argument("--out", type=Path, default=None, help="默认输出到 runs/base_cls（自定义划分自动带目录后缀）")
     parser.add_argument("--batch-size", type=int, default=16, help="单次前向样本数，自动累积到 64")
     parser.add_argument("--epochs", type=int, default=30, help="总轮数，含已经完成的轮次")
     parser.add_argument("--seed", type=int, default=42)
@@ -202,7 +225,11 @@ def main():
     device = torch.device("cuda")
     print("PyTorch", torch.__version__, "GPU", torch.cuda.get_device_name(0))
     data = find_data(args.data)
-    out = args.out.expanduser().resolve()
+    try:
+        split_root, split_extra = split_config_fields(data, args.split_dir)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    out = resolve_out_dir(args.out, split_root if args.split_dir is not None else None)
     last = out / "last.pt"
     if args.resume and not last.is_file():
         parser.error(f"未找到断点 {last}")
@@ -215,9 +242,7 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=0.01)
     scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=[20], gamma=0.1)
     accumulate = 64 // args.batch_size
-    config = dict(data=str(data), seed=args.seed, batch_size=args.batch_size,
-                  effective_batch=64, lr=5e-4, weight_decay=0.01, sampling_rate=18,
-                  official_test=args.official_test)
+    config = build_config(data, args, split_extra)
     print("parameters", sum(p.numel() for p in model.parameters()), config, flush=True)
     start, history = 0, []
     if args.resume:
@@ -234,7 +259,8 @@ def main():
     else:
         print("Random initialization, no pretrained weights")
 
-    train, test = datasets(data, args.official_test)
+    train, test = datasets(data, args.official_test, split_dir=args.split_dir,
+                           expected_split_extra=(split_extra if args.split_dir is not None else None))
     loader = DataLoader(train, batch_size=args.batch_size, shuffle=True, pin_memory=True, num_workers=0)
     if args.check:
         check_update(model, loader, device, optimizer, accumulate)

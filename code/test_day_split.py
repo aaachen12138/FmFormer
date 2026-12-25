@@ -11,7 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from fmformer_splits import (apply_custom_split, furnace_rows, read_splits,
-                             resolve_split_dir, validate_splits)
+                             resolve_split_dir, split_config_fields,
+                             validate_splits)
 from make_day_split import generate
 
 
@@ -62,7 +63,12 @@ class DaySplitTest(unittest.TestCase):
             self.video(name, n)
         self.generate()
         meta = json.loads((self.out / "split_meta.json").read_bytes())
-        expected = Path(__file__).resolve().parents[1] / "data" / "day_test_4-20.expected.json"
+        here = Path(__file__).resolve().parent
+        expected = next(
+            p for p in (here / "data" / "day_test_4-20.expected.json",
+                        here.parent / "data" / "day_test_4-20.expected.json")
+            if p.is_file()
+        )
         for key, value in json.loads(expected.read_bytes()).items():
             self.assertEqual(meta[key], value)
         a, b, hashes = read_splits(self.out, NAMES)
@@ -192,6 +198,22 @@ class DaySplitTest(unittest.TestCase):
                          [(NAMES[0], [0, 1]), (NAMES[2], [2, 3, 4])])
         with self.assertRaises(ValueError):
             list(furnace_rows(NAMES, [0, 5, 0], rows[:-1]))
+
+    def test_split_config_fields_default_and_custom(self):
+        root, extra = split_config_fields(self.data, None)
+        self.assertEqual(root, self.data)
+        self.assertEqual(extra, {})
+        self.generate()
+        root, extra = split_config_fields(self.data, self.out)
+        self.assertEqual(root, self.out.resolve())
+        self.assertEqual(set(extra), {"split_dir", "train_sha256", "test_sha256"})
+        self.assertEqual(extra["split_dir"], str(self.out.resolve()))
+        with (self.out / "test.json").open("ab") as stream:
+            stream.write(b" ")
+        with self.assertRaisesRegex(ValueError, "SHA256"):
+            split_config_fields(self.data, self.out)
+        with self.assertRaises(FileNotFoundError):
+            split_config_fields(self.data, self.data / "missing_split")
 
 
 if __name__ == "__main__":

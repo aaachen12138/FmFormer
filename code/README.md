@@ -1,25 +1,21 @@
-# 按天划分实现与 v2 复核
+# 按天划分实现与入口接入
 
-当前包含 [生成器](make_day_split.py)、[共享校验与数据集适配](fmformer_splits.py) 和 [标准库测试](test_day_split.py)。[数据布局与生成命令](../data/README.md) 在 `data/`。从仓库根目录运行测试，使用 Python 3.9 或更新版本。
+当前包含 [生成器](make_day_split.py)、[共享校验与数据集适配](fmformer_splits.py)、[生成器与校验单测](test_day_split.py)、[入口集成测试](test_entry_integration.py)，以及已接入 `--split-dir` 的三个入口脚本（[train_fmformer.py](train_fmformer.py)、[train_joint.py](train_joint.py)、[compare_fmformer.py](compare_fmformer.py)）。[数据布局与生成命令](../data/README.md) 在 `data/`。
+
+从仓库根目录运行全部标准库测试（无需 PyTorch，Python 3.9+）：
 
 ```bash
 python -m unittest discover -s code -v
+python -S -m unittest discover -s code -v
 ```
 
-## v2 审核结论
+## 已完成接入要点（对照 v2 设计）
 
-[v2 设计](../FmFormer_day_split_design.md) 可以分阶段实施。独立模块让生成器与测试无需导入 PyTorch，也避免引入局部数据集子类。此提交中没有原训练、比较脚本和本地版 FMF，下面是接入约定。当前只有生成器接受命令行参数。
+1. **`train_fmformer.py`**：新增 `--split-dir`（默认 `None`）。加载 `.mat` 前先通过 `split_config_fields()` 校验目录与 SHA256 并比对旧断点 `config`；默认模式保留原 8 键 `config` 与 `runs/base_cls`；自定义模式默认隔离输出到 `runs/base_cls_<split_name>`，并在 `datasets()` 中通过 `apply_custom_split(..., repo_train=False, repo_test=bool(official_test))` 替换划分与复核 TOCTOU 哈希。
+2. **`train_joint.py`**：新增 `--split-dir`（默认 `None`）。默认模式保留原 15 键 `config`、`(214921, 55000)` 校验与 `runs/joint_a01` 自动续训逻辑；自定义模式在 `FixedFrames` 构造之前通过 `apply_custom_split(..., repo_train=False, repo_test=True)` 更新原生 `ViCuDataset`（`repo` 协议保持纯原生类，兼容 `num_workers=2` 的 `fork`/`spawn`），默认输出目录自动追加 `_<split_name>` 隔离；自定义划分 `--resume` 支持按 `split_dir` 精确匹配未完成的非默认 `alpha` 实验并在多实验并存时要求显式 `--out`；按炉次评估改用 `furnace_rows()` 自动跳过 0 样本炉次。
+3. **`compare_fmformer.py`**：新增 `--split-dir`（默认 `None`）。未显式传 `--scratch` 时，默认权重路径与 `train_fmformer.py` 对应输出目录一致（默认模式为 `runs/base_cls/final.pth`，自定义划分为 `runs/base_cls_<split_name>/final.pth`），避免静默使用旧模型；`audit_split()` 在模型加载与 `fixed` 评估前校验键集、边界、非空及自定义早期帧连续性约束；`fixed` 与 `repo` 双协议共用同一划分并核对哈希一致，`by_video` 改用 `furnace_rows()` 跳过 0 样本炉次。
+4. **未改动项**：`FMF/` 官方包源码与原始 `pixel-level/{train,test}.json` 均保持原样。
 
-| 设计位置 | 复核结果及处理 |
-|---|---|
-| 第 38、149–153、170 行 | 若训练也启用官方替换，只校验测试侧会遗漏训练侧。按各自实例的采样参数独立确定阈值。两侧的检查只在自定义划分且启用替换时生效。 |
-| 第 66、169、190、215 行 | 原生实例初始化会先读原路径的 JSON。需保留原文件。替换应在构造固定帧包装器或 DataLoader 之前完成，防止缓存旧索引。 |
-| 第 97–102 行 | 官方取电流按每两行首行的时间戳建索引。生成器按此核对，且保留同秒多帧。原始索引需唯一、无交集、在界内且合计等于帧数。 |
-| 第 143、194–204、217 行 | 先验证各数组长度，防止 zip 静默截断。依据完整长度序列逐段取行，仅输出非空段。保留评估顺序和尾批，4-20 应独占 89,937 行。 |
+## 待服务器 GPU 环境实测项目
 
-## 三个入口待接入
-
-1. `train_fmformer.py` 和 `train_joint.py` 增加 `--split-dir`，默认值为 `None`。在训练和测试原生对象已创建并配置好模式后，调用 `apply_custom_split(train, test, args.split_dir, repo_train=..., repo_test=...)`。两个布尔值应根据实际取样逻辑指定。固定目标帧的一侧关闭替换。若同一份索引还用于官方协议，则按官方协议检查。
-2. `apply_custom_split` 返回可合并到原配置的附加字段。默认返回空字典且不修改对象。自定义模式返回绝对路径和两份哈希。保留原默认配置、计数与哈希计算方式。恢复时先比对配置，再写输出。联合训练与分类训练的自定义运行目录都应与历史输出隔离。
-3. `compare_fmformer.py` 的 fixed、repo 路径传入同一划分。只构造测试对象时可传 `train=None`。用 `read_splits` 和 `validate_splits` 返回的计数与哈希核对两次加载，避免自定义模式沿用 55,000。联合评估和比较使用 `furnace_rows(names, lengths, rows)` 遍历非空炉次。
-4. 原有训练脚本到位后，按 v2 第 4、6 节复核真实旧断点恢复、按天划分恢复、两种协议完整评估与多 worker。当前测试用临时目录和模拟视频长度，不加载模型或真实断点。
+本地标准库单测（26/26，`python` 与 `python -S` 均通过）覆盖生成器、校验、配置隔离、自定义非默认 `alpha` 续训、默认 `--scratch` 路径一致性和 mock 入口逻辑；真实 PyTorch/CUDA 下的单步 `--check`、`num_workers=2` 完整评估（`fixed` 与 `repo`）以及真实旧断点 `--resume` 需在服务器 GPU 环境实测验收。
