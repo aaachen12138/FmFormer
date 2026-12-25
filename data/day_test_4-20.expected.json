@@ -1,0 +1,17 @@
+{
+  "train_days": ["4-19", "5-10"],
+  "test_days": ["4-20"],
+  "total_train": 179984,
+  "total_test": 89937,
+  "by_furnace": {
+    "SaveToAvi-4-19-21_40_52-6002.mat": {
+      "day": "4-19", "total_frames": 31826, "train_frames": 31826, "test_frames": 0
+    },
+    "SaveToAvi-4-20-1_13_52-6002.mat": {
+      "day": "4-20", "total_frames": 89937, "train_frames": 0, "test_frames": 89937
+    },
+    "SaveToAvi-5-10-21_30_52-6001.mat": {
+      "day": "5-10", "total_frames": 148158, "train_frames": 148158, "test_frames": 0
+    }
+  }
+}
