@@ -157,6 +157,13 @@ def evaluate(protocol, data, cfg, models, seed, *, split_dir=None, expected_spli
     return summary
 
 
+def resolve_scratch_path(scratch_arg, split_root=None, *, default_root=ROOT):
+    if scratch_arg is not None:
+        return Path(scratch_arg).expanduser().resolve()
+    import train_fmformer
+    return train_fmformer.resolve_out_dir(None, split_root, default_root=default_root) / "final.pth"
+
+
 def main():
     import torch
     import train_fmformer
@@ -164,20 +171,21 @@ def main():
     parser.add_argument("--data", type=Path, default=ROOT)
     parser.add_argument("--split-dir", type=Path, default=None, help="自定义划分目录，含 train.json 与 test.json")
     parser.add_argument("--repo", type=Path, default=ROOT / "FMF-Benchmark-207e6e22")
-    parser.add_argument("--scratch", type=Path, default=ROOT / "runs/base_cls/final.pth")
+    parser.add_argument("--scratch", type=Path, default=None, help="默认使用 train_fmformer.py 对应输出目录下的 final.pth")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     if not torch.cuda.is_available():
         parser.error("请在服务器的 CUDA 环境运行")
     data = train_fmformer.find_data(args.data)
     try:
-        split_config_fields(data, args.split_dir)
+        split_root, _ = split_config_fields(data, args.split_dir)
         split_info = audit_split(data, args.split_dir)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     repo = args.repo.resolve()
     cfgfile = repo / "configs/CfgForViCu_Cls.yaml"
-    weights = {"released": repo / "state_dict_vicu_cls.pth", "scratch": args.scratch.resolve()}
+    scratch_path = resolve_scratch_path(args.scratch, split_root if args.split_dir is not None else None)
+    weights = {"released": repo / "state_dict_vicu_cls.pth", "scratch": scratch_path}
     for file in [cfgfile, repo / "FMF/models/VitForViCu.py", *weights.values()]:
         if not file.is_file():
             parser.error(f"缺少文件 {file}")

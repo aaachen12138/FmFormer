@@ -375,12 +375,33 @@ def run_settings(args, root=ROOT):
     alpha = args.alpha
     out = args.out
     split_dir = getattr(args, "split_dir", None)
-    if args.resume and out is None and alpha is None and split_dir is None:
-        candidates = [root / "runs" / name for name in ("joint_a01", "joint_base")]
+    split_resolved = Path(split_dir).expanduser().resolve() if split_dir is not None else None
+    if args.resume and out is None and alpha is None:
+        if split_resolved is None:
+            candidates = [root / "runs" / name for name in ("joint_a01", "joint_base")]
+        else:
+            runs_dir = root / "runs"
+            split_str = str(split_resolved)
+            suffix = f"_{split_resolved.name}"
+            candidates = []
+            if runs_dir.is_dir():
+                for p in sorted(runs_dir.iterdir()):
+                    if not p.is_dir():
+                        continue
+                    cfg_path = p / "config.json"
+                    if cfg_path.is_file():
+                        try:
+                            cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            continue
+                        if isinstance(cfg_data, dict) and cfg_data.get("split_dir") == split_str and "alpha" in cfg_data:
+                            candidates.append(p)
+                    elif p.name.startswith("joint_") and p.name.endswith(suffix):
+                        candidates.append(p)
         pending = [p for p in candidates if (p / "last.pt").is_file()
                    and not all((p / f).is_file() for f in ("test.json", "test_repo.json"))]
         if len(pending) > 1:
-            raise ValueError("有两份未完成的实验，请用 --out 指定要恢复的目录")
+            raise ValueError("有两份及以上未完成的实验，请用 --out 指定要恢复的目录")
         if pending:
             out = pending[0]
     if alpha is None and args.resume and out is not None:
@@ -391,8 +412,8 @@ def run_settings(args, root=ROOT):
         alpha = DEFAULT_ALPHA
     if out is None:
         name = {0.1: "joint_a01", 1.0: "joint_base"}.get(alpha, f"joint_alpha_{alpha}")
-        if split_dir is not None:
-            name = f"{name}_{Path(split_dir).expanduser().resolve().name}"
+        if split_resolved is not None:
+            name = f"{name}_{split_resolved.name}"
         out = root / "runs" / name
     return alpha, out.expanduser().resolve()
 

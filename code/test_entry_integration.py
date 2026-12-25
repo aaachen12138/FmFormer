@@ -36,6 +36,10 @@ def _ensure_ml_stubs():
             return out
 
         class _FakeArray(list):
+            def __getitem__(self, item):
+                res = super().__getitem__(item)
+                return _FakeArray(res) if isinstance(item, slice) else res
+
             @property
             def ndim(self):
                 return 2 if self and isinstance(self[0], (list, tuple)) else 1
@@ -351,6 +355,61 @@ class TrainJointSplitTest(unittest.TestCase):
         changed_extra = dict(extra, test_sha256="f" * 64)
         self.assertNotEqual(cfg_custom, train_joint.build_config(self.data, args_custom, split_root, changed_extra, "2.7.1"))
 
+    def test_joint_custom_split_resume_non_default_alpha(self):
+        import train_joint
+
+        # Unrelated unfinished runs that must NEVER be picked for self.split:
+        # 1) default split run in runs/joint_a01
+        default_run = self.root / "runs" / "joint_a01"
+        default_run.mkdir(parents=True)
+        (default_run / "last.pt").write_bytes(b"default")
+        (default_run / "config.json").write_text(json.dumps({"alpha": 0.1}), encoding="utf-8")
+
+        # 2) different split directory run
+        other_split = self.root / "splits" / "other_split"
+        generate(self.data, ["4-19", "4-20"], ["5-10"], other_split)
+        other_run = self.root / "runs" / "joint_alpha_0.5_other_split"
+        other_run.mkdir(parents=True)
+        (other_run / "last.pt").write_bytes(b"other")
+        (other_run / "config.json").write_text(
+            json.dumps({"alpha": 0.5, "split_dir": str(other_split.resolve())}), encoding="utf-8"
+        )
+
+        # Case A: single unfinished non-default alpha=1.0 run for self.split
+        run_a10 = self.root / "runs" / "joint_base_day_test_4-20"
+        run_a10.mkdir(parents=True)
+        (run_a10 / "last.pt").write_bytes(b"a10")
+        (run_a10 / "config.json").write_text(
+            json.dumps({"alpha": 1.0, "split_dir": str(self.split.resolve())}), encoding="utf-8"
+        )
+        args = argparse.Namespace(alpha=None, out=None, split_dir=self.split, resume=True)
+        alpha, out = train_joint.run_settings(args, root=self.root)
+        self.assertEqual(alpha, 1.0)
+        self.assertEqual(out, run_a10.resolve())
+
+        # Case B: second unfinished run (alpha=0.5) for the same split_dir -> ambiguous, must raise
+        run_a05 = self.root / "runs" / "joint_alpha_0.5_day_test_4-20"
+        run_a05.mkdir(parents=True)
+        (run_a05 / "last.pt").write_bytes(b"a05")
+        (run_a05 / "config.json").write_text(
+            json.dumps({"alpha": 0.5, "split_dir": str(self.split.resolve())}), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(ValueError, "--out"):
+            train_joint.run_settings(args, root=self.root)
+
+        # Case C: explicit --alpha disambiguates to matching custom-split directory
+        args_a05 = argparse.Namespace(alpha=0.5, out=None, split_dir=self.split, resume=True)
+        alpha, out = train_joint.run_settings(args_a05, root=self.root)
+        self.assertEqual(alpha, 0.5)
+        self.assertEqual(out, run_a05.resolve())
+
+        # Case D: once run_a10 finishes evaluation, only run_a05 remains pending -> auto-selected
+        (run_a10 / "test.json").write_text("{}", encoding="utf-8")
+        (run_a10 / "test_repo.json").write_text("{}", encoding="utf-8")
+        alpha, out = train_joint.run_settings(args, root=self.root)
+        self.assertEqual(alpha, 0.5)
+        self.assertEqual(out, run_a05.resolve())
+
     def test_joint_make_splits_applies_before_fixed_frames_and_keeps_native_repo(self):
         import train_joint
         from fmformer_splits import split_config_fields
@@ -489,6 +548,28 @@ class CompareFmformerSplitTest(unittest.TestCase):
             compare_fmformer.load_eval_dataset(
                 "repo", self.data, cfg, split_dir=self.split, expected_split=bad_info
             )
+
+    def test_compare_default_scratch_matches_train_fmformer_out(self):
+        import compare_fmformer
+        import train_fmformer
+
+        # Default mode (no --split-dir, no --scratch) -> runs/base_cls/final.pth
+        self.assertEqual(
+            compare_fmformer.resolve_scratch_path(None, None, default_root=self.root),
+            (self.root / "runs/base_cls/final.pth").resolve(),
+        )
+        # Custom --split-dir without --scratch -> matches train_fmformer custom output dir
+        expected_custom = train_fmformer.resolve_out_dir(None, self.split.resolve(), default_root=self.root) / "final.pth"
+        self.assertEqual(
+            compare_fmformer.resolve_scratch_path(None, self.split.resolve(), default_root=self.root),
+            expected_custom,
+        )
+        # Explicit --scratch always wins
+        explicit = self.root / "custom_weights.pth"
+        self.assertEqual(
+            compare_fmformer.resolve_scratch_path(explicit, self.split.resolve(), default_root=self.root),
+            explicit.resolve(),
+        )
 
 
 if __name__ == "__main__":
