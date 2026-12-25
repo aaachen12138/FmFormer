@@ -9,6 +9,10 @@ from pathlib import Path
 
 import numpy as np
 
+from fmformer_splits import (apply_custom_split, furnace_rows, read_splits,
+                             resolve_split_dir, split_config_fields,
+                             validate_splits)
+
 ROOT = Path(__file__).resolve().parent
 KEYS = ("ACC", "F1", "FDR", "MDR")
 MODELS = ("released", "scratch")
@@ -42,41 +46,84 @@ def summarize(y, released, scratch):
                 only_scratch_correct=int((~a & b).sum()))
 
 
-def audit_split(path):
-    train, test = [json.loads((path / f"{s}.json").read_text(encoding="utf-8"))
-                   for s in ("train", "test")]
-    if set(train) != set(test):
-        raise ValueError("训练集和测试集的炉次名不一致")
-    for k, ids in test.items():
-        if set(ids).intersection(train[k]) or len(ids) != len(set(ids)):
-            raise ValueError(f"{k} 目标帧交叉或测试帧重复")
-    n = sum(map(len, test.values()))
-    if n != 55000 or sum(map(len, train.values())) != 214921:
-        raise ValueError("划分与首次实验不一致，请检查 FMFBenchmarkV2")
-    return dict(n=n, early=sum(i < 179 for ids in test.values() for i in ids),
-                train_sha256=sha256(path / "train.json"), test_sha256=sha256(path / "test.json"))
+def audit_split(path, split_dir=None):
+    custom_split = split_dir is not None
+    split_root = resolve_split_dir(path, split_dir)
+    videos_dir = Path(path) / "videos"
+    if videos_dir.is_dir():
+        names = sorted(p.name for p in videos_dir.glob("*.mat"))
+    else:
+        names = sorted(json.loads((split_root / "train.json").read_text(encoding="utf-8")).keys())
+    train_lists, test_lists, hashes = read_splits(split_root, names)
+    ts_dir = Path(path) / "timestamps"
+    ts_files = [ts_dir / Path(n).with_suffix(".csv").name for n in names]
+    if all(p.is_file() for p in ts_files):
+        lengths = [len(p.read_text(encoding="utf-8-sig").splitlines()) - 1 for p in ts_files]
+        n_train, n_test = validate_splits(
+            names, lengths, train_lists, test_lists,
+            require_exact_counts=(None if custom_split else (214921, 55000)),
+            test_threshold=(179 if custom_split else None),
+        )
+    else:
+        for k, a, b in zip(names, train_lists, test_lists):
+            if len(set(a + b)) != len(a) + len(b):
+                raise ValueError(f"{k} 目标帧交叉或重复")
+            if custom_split and b and min(b) < 179 and (len(b) <= 179 or b != list(range(len(b)))):
+                raise ValueError(f"{k} test 含早期帧，随机替换要求完整 range(N) 且 N > 179")
+        n_train = sum(map(len, train_lists))
+        n_test = sum(map(len, test_lists))
+        if not n_train or not n_test:
+            raise ValueError("训练集或测试集为空")
+        if not custom_split and (n_test != 55000 or n_train != 214921):
+            raise ValueError("划分与首次实验不一致，请检查 FMFBenchmarkV2")
+    info = dict(n=n_test, n_train=n_train,
+                early=sum(i < 179 for ids in test_lists for i in ids), **hashes)
+    if custom_split:
+        info["split_dir"] = str(split_root)
+    return info
 
 
-def evaluate(protocol, data, cfg, models, seed):
+def summarize_by_video(files, lens, arr):
+    return {filename: summarize(*part.T) for filename, part in furnace_rows(files, lens, arr)}
+
+
+def load_eval_dataset(protocol, data, cfg, *, split_dir=None, expected_split=None):
+    from FMF.datasets import build_dataset
+    import train_fmformer
+
+    expected_extra = None
+    if split_dir is not None and expected_split is not None:
+        expected_extra = {k: expected_split[k] for k in ("split_dir", "train_sha256", "test_sha256")}
+    if protocol == "repo":
+        # 公开代码在历史不足时随机替换目标帧，固定 worker 的随机种子。
+        ds = build_dataset(name=cfg.TEST.DATASET, cfg=cfg, split="test")
+        if split_dir is not None:
+            actual_extra = apply_custom_split(None, ds, split_dir, repo_train=False, repo_test=True)
+            if expected_extra is not None and actual_extra != expected_extra:
+                raise ValueError("repo 评估加载的自定义划分文件与审核结果不一致")
+        batch, workers = cfg.TEST.BATCH_SIZE, cfg.DATA_LOADER.NUM_WORKERS
+    else:
+        # 使用首次训练的评估逻辑，严格保留 test.json 目标帧。
+        _, ds = train_fmformer.datasets(data, official_test=False, split_dir=split_dir,
+                                        expected_split_extra=expected_extra)
+        batch, workers = 16, 0
+    expected_n = expected_split["n"] if expected_split is not None else 55000
+    if len(ds) != expected_n or ds.mode != "test":
+        raise ValueError(f"测试集大小或模式不正确: len={len(ds)}, expected={expected_n}, mode={ds.mode}")
+    return ds, batch, workers
+
+
+def evaluate(protocol, data, cfg, models, seed, *, split_dir=None, expected_split=None):
     import torch
     from torch.utils.data import DataLoader
-    from FMF.datasets import build_dataset
     from FMF.utils.metrics import ClassificationMetric
-    import train_fmformer
 
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    if protocol == "repo":
-        # 公开代码在历史不足时随机替换目标帧，固定 worker 的随机种子。
-        ds = build_dataset(name=cfg.TEST.DATASET, cfg=cfg, split="test")
-        batch, workers = cfg.TEST.BATCH_SIZE, cfg.DATA_LOADER.NUM_WORKERS
-    else:
-        # 使用首次训练的评估逻辑，严格保留 test.json 目标帧。
-        _, ds = train_fmformer.datasets(data, official_test=False)
-        batch, workers = 16, 0
-    if len(ds) != 55000 or ds.mode != "test":
-        raise ValueError("测试集大小或模式不正确")
+    ds, batch, workers = load_eval_dataset(
+        protocol, data, cfg, split_dir=split_dir, expected_split=expected_split
+    )
     loader = DataLoader(ds, batch_size=batch, num_workers=workers, pin_memory=True,
                         shuffle=False, generator=torch.Generator().manual_seed(seed))
     print(f"{protocol}  batch={batch}  workers={workers}  N={len(ds)}", flush=True)
@@ -106,11 +153,7 @@ def evaluate(protocol, data, cfg, models, seed):
         print(f"{protocol:6} {name:9}", "  ".join(f"{k}={shown[k]:.4%}" for k in KEYS),
               f" FP={summary[name]['FP']} FN={summary[name]['FN']}", flush=True)
     # 只按各炉次的实际顺序分组；repo 的早期帧可能已被换掉，不冒充原始帧编号。
-    start = 0
-    summary["by_video"] = {}
-    for filename, n in zip(ds.fmf_files["videos"], ds.lens):
-        summary["by_video"][filename] = summarize(*arr[start:start+n].T)
-        start += n
+    summary["by_video"] = summarize_by_video(ds.fmf_files["videos"], ds.lens, arr)
     return summary
 
 
@@ -119,6 +162,7 @@ def main():
     import train_fmformer
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=ROOT)
+    parser.add_argument("--split-dir", type=Path, default=None, help="自定义划分目录，含 train.json 与 test.json")
     parser.add_argument("--repo", type=Path, default=ROOT / "FMF-Benchmark-207e6e22")
     parser.add_argument("--scratch", type=Path, default=ROOT / "runs/base_cls/final.pth")
     parser.add_argument("--seed", type=int, default=42)
@@ -126,6 +170,11 @@ def main():
     if not torch.cuda.is_available():
         parser.error("请在服务器的 CUDA 环境运行")
     data = train_fmformer.find_data(args.data)
+    try:
+        split_config_fields(data, args.split_dir)
+        split_info = audit_split(data, args.split_dir)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     repo = args.repo.resolve()
     cfgfile = repo / "configs/CfgForViCu_Cls.yaml"
     weights = {"released": repo / "state_dict_vicu_cls.pth", "scratch": args.scratch.resolve()}
@@ -142,7 +191,7 @@ def main():
         raise ValueError("配置不匹配，请检查 CfgForViCu_Cls.yaml")
     result = dict(reference=REFERENCE, seed=args.seed, torch=str(torch.__version__),
                   gpu=torch.cuda.get_device_name(), data=str(data), repo=str(repo),
-                  split=audit_split(data), weights={}, config_sha256=sha256(cfgfile),
+                  split=split_info, weights={}, config_sha256=sha256(cfgfile),
                   sampling_rate=cfg.DATA.SAMPLING_RATE)
     models = {}
     for name, path in weights.items():
@@ -157,7 +206,8 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     print("Results:", output, flush=True)
     for protocol in ("fixed", "repo"):
-        result[protocol] = evaluate(protocol, data, cfg, models, args.seed)
+        result[protocol] = evaluate(protocol, data, cfg, models, args.seed,
+                                    split_dir=args.split_dir, expected_split=split_info)
         (output / f"{protocol}.json").write_text(
             json.dumps(result[protocol], indent=2, ensure_ascii=False), encoding="utf-8")
     old = weights["scratch"].with_name("test.json")

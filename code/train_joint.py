@@ -21,6 +21,8 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset
 
 import train_fmformer as base
+from fmformer_splits import (apply_custom_split, furnace_rows,
+                             split_config_fields, validate_splits)
 
 ROOT = Path(__file__).resolve().parent
 PAPER = dict(ACC=0.9837, F1=0.9847, FDR=0.0217, MDR=0.0117, mIoU=0.8409)
@@ -98,7 +100,7 @@ class FixedFrames(Dataset):
         return clip, current, mask
 
 
-def make_splits(path):
+def make_splits(path, split_dir=None, *, expected_split_extra=None):
     from FMF.datasets.ViCuDataset import ViCuDataset
     print("Loading videos, currents and masks:", path, flush=True)
     train = ViCuDataset("train", str(path), num_frames=10, sampling_rate=18,
@@ -108,16 +110,20 @@ def make_splits(path):
     test.keep_target = False
     test.frame_split = train.get_frame_split("test", str(path), train.fmf_files)
     test.lens = list(map(len, test.frame_split))
+    if split_dir is not None:
+        actual_extra = apply_custom_split(train, test, split_dir,
+                                          repo_train=False, repo_test=True)
+        if expected_split_extra is not None and actual_extra != expected_split_extra:
+            raise ValueError("加载数据集期间自定义划分文件发生变化，请重新启动")
+    else:
+        validate_splits(train.fmf_files["videos"], list(map(len, train.videos)),
+                        train.frame_split, test.frame_split,
+                        require_exact_counts=(214921, 55000))
     for i, name in enumerate(train.fmf_files["videos"]):
         a, b = train.frame_split[i], test.frame_split[i]
-        if (len(set(a + b)) != len(a) + len(b) or min(a + b) < 0 or
-                max(a + b) >= len(train.videos[i])):
-            raise ValueError(f"{name}: 索引重复、交叉或越界")
         if train.labels[i].shape != (len(train.videos[i]), 64, 64):
             raise ValueError(f"{name}: 掩膜形状不匹配 {train.labels[i].shape}")
         print(name, "train", len(a), "test", len(b))
-    if (len(train), len(test)) != (214921, 55000):
-        raise ValueError("样本数与 FMFBenchmarkV2 首轮实验不一致，请核实数据路径")
     return FixedFrames(train), FixedFrames(test), test
 
 
@@ -231,6 +237,10 @@ def check_export(model, batch):
     print("classification export matches joint logits")
 
 
+def aggregate_by_furnace(files, lens, rows):
+    return {name: scores(*part.sum(0).tolist()) for name, part in furnace_rows(files, lens, rows)}
+
+
 def one_epoch(model, loader, alpha, optimizer=None, check=False):
     training = optimizer is not None
     model.train(training)
@@ -304,8 +314,7 @@ def one_epoch(model, loader, alpha, optimizer=None, check=False):
         files = ds.files if isinstance(ds, FixedFrames) else ds.fmf_files["videos"]
         rows = torch.cat(records).cpu()
         matrices = rows.sum(0)
-        for name, part in zip(files, rows.split(ds.lens)):
-            breakdown[name] = scores(*part.sum(0).tolist())
+        breakdown = aggregate_by_furnace(files, ds.lens, rows)
     result = dict(loss=mean, pixel_loss=pix, cls_loss=cls, **scores(*matrices.tolist()),
                   seconds=round(time.perf_counter()-start, 2))
     if breakdown:
@@ -365,7 +374,8 @@ def run_settings(args, root=ROOT):
     """不同权重分目录。续训沿用原配置，兼容先前 alpha=1 的断点。"""
     alpha = args.alpha
     out = args.out
-    if args.resume and out is None and alpha is None:
+    split_dir = getattr(args, "split_dir", None)
+    if args.resume and out is None and alpha is None and split_dir is None:
         candidates = [root / "runs" / name for name in ("joint_a01", "joint_base")]
         pending = [p for p in candidates if (p / "last.pt").is_file()
                    and not all((p / f).is_file() for f in ("test.json", "test_repo.json"))]
@@ -381,14 +391,31 @@ def run_settings(args, root=ROOT):
         alpha = DEFAULT_ALPHA
     if out is None:
         name = {0.1: "joint_a01", 1.0: "joint_base"}.get(alpha, f"joint_alpha_{alpha}")
+        if split_dir is not None:
+            name = f"{name}_{Path(split_dir).expanduser().resolve().name}"
         out = root / "runs" / name
     return alpha, out.expanduser().resolve()
+
+
+def build_config(data, args, split_root, split_extra, torch_version):
+    train_sha = split_extra["train_sha256"] if split_extra else hashlib.sha256(
+        (Path(split_root) / "train.json").read_bytes()).hexdigest()
+    test_sha = split_extra["test_sha256"] if split_extra else hashlib.sha256(
+        (Path(split_root) / "test.json").read_bytes()).hexdigest()
+    config = dict(data=str(data), seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
+                  alpha=args.alpha, lr=5e-4, weight_decay=0.01, decay_after=20, gamma=0.1,
+                  frames=10, sampling_rate=18, current_seconds=120, torch=torch_version,
+                  train_sha256=train_sha, test_sha256=test_sha)
+    if split_extra:
+        config["split_dir"] = split_extra["split_dir"]
+    return config
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=ROOT)
-    parser.add_argument("--out", type=Path, help="默认按 alpha 分目录保存实验")
+    parser.add_argument("--split-dir", type=Path, default=None, help="自定义划分目录，含 train.json 与 test.json")
+    parser.add_argument("--out", type=Path, help="默认按 alpha 分目录保存实验（自定义划分自动带目录后缀）")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=64)
@@ -414,11 +441,11 @@ def main():
     elif not args.check and out.exists() and any(out.iterdir()):
         parser.error(f"{out} 非空。续训使用 --resume，新实验使用另一个 --out")
     data = base.find_data(args.data)
-    config = dict(data=str(data), seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
-                  alpha=args.alpha, lr=5e-4, weight_decay=0.01, decay_after=20, gamma=0.1,
-                  frames=10, sampling_rate=18, current_seconds=120, torch=str(torch.__version__),
-                  train_sha256=hashlib.sha256((data / "train.json").read_bytes()).hexdigest(),
-                  test_sha256=hashlib.sha256((data / "test.json").read_bytes()).hexdigest())
+    try:
+        split_root, split_extra = split_config_fields(data, args.split_dir)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    config = build_config(data, args, split_root, split_extra, str(torch.__version__))
     set_seed(args.seed)
     model = build_joint().cuda()
     optimizer = torch.optim.AdamW(model.parameters(), lr=config["lr"],
@@ -441,7 +468,10 @@ def main():
     else:
         print("Random initialization, no pretrained weights", flush=True)
 
-    train, fixed, repo = make_splits(data)
+    train, fixed, repo = make_splits(
+        data, split_dir=args.split_dir,
+        expected_split_extra=(split_extra if args.split_dir is not None else None),
+    )
     loader = DataLoader(train, batch_size=args.batch_size, shuffle=True,
                         pin_memory=True, num_workers=0)
     if args.check:
